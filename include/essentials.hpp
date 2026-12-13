@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <sstream>
 #include <numeric>
 #include <random>
 #include <type_traits>
@@ -131,17 +132,42 @@ static void save_pod(std::ostream& os, T const& val) {
     static_assert(is_pod<T>::value);
     os.write(reinterpret_cast<char const*>(&val), sizeof(T));
 }
+/*
+    Integers are saved to C++ source with their stdint types and constant macros,
+    as the size of long and its L suffix depends on the platform.
+*/
+template <typename T>
+struct is_stdint {
+    static constexpr bool value = std::is_integral<T>::value &&
+                                  !std::is_same<typename std::remove_cv<T>::type, bool>::value &&
+                                  sizeof(T) <= 8;
+};
+
+template <typename T>
+static std::string source_type() {
+    if constexpr (is_stdint<T>::value) {
+        return (std::is_signed<T>::value ? "int" : "uint") + std::to_string(sizeof(T) * 8) + "_t";
+    } else {
+        return demangle(typeid(T).name());
+    }
+}
+
+template <typename T>
+static void save_constant(std::ostream& os, T const& val) {
+    if constexpr (is_stdint<T>::value) {
+        // + for the char types as numbers
+        os << (std::is_signed<T>::value ? "INT" : "UINT") << sizeof(T) * 8 << "_C(" << +val << ")";
+    } else {
+        os << val;
+    }
+}
+
 template <typename T>
 static void save_pod(std::ostream& os, const std::string name, T const& val) {
     static_assert(is_pod<T>::value);
-    const std::string type = demangle(typeid(T).name());
     if (name.size())
-        os << "/*" << type << " " << name << "*/ ";
-    os << val;
-    if (type.find("unsigned long") != std::string::npos)
-        os << "UL";
-    else if (type.find(" long") != std::string::npos)
-        os << "L";
+        os << "/*" << source_type<T>() << " " << name << "*/ ";
+    save_constant(os, val);
 }
 
 std::ostream& operator<<(std::ostream& os, __uint128_t value) {
@@ -168,12 +194,15 @@ std::ostream& operator<<(std::ostream& os, __int128_t value) {
 static void save_pod(std::ostream& os, const std::string name, const __uint128_t val) {
     if (name.size())
         os << "/*__uint128_t " << name << "*/ ";
-    if ((uint64_t)(val << 64) > 0)
-        os << "((__uint128_t)0x" << std::hex
-           << (uint64_t)(val << 64) << " | 0x" << (uint64_t)(val & UINT64_MAX)
-           << ")" << std::dec;
+    // there are no 128-bit literals
+    const uint64_t high = static_cast<uint64_t>(val >> 64);
+    const uint64_t low = static_cast<uint64_t>(val);
+    os << std::hex;
+    if (high > 0)
+        os << "(((__uint128_t)UINT64_C(0x" << high << ") << 64) | UINT64_C(0x" << low << "))";
     else
-        os << "(__uint128_t)0x" << std::hex << (uint64_t)(val & UINT64_MAX) << std::dec;
+        os << "(__uint128_t)UINT64_C(0x" << low << ")";
+    os << std::dec;
 }
 
 template <typename T, typename Allocator>
@@ -184,28 +213,23 @@ static void save_vec(std::ostream& os, std::vector<T, Allocator> const& vec) {
     os.write(reinterpret_cast<char const*>(vec.data()),
              static_cast<std::streamsize>(sizeof(T) * n));
 }
+/* Declares the vector as static array, as vectors cannot be initialized at compile-time. */
 template <typename T, typename Allocator>
 static void save_vec(std::ostream& os, const std::string name, std::vector<T, Allocator> const& vec) {
     static_assert(is_pod<T>::value);
     size_t n = vec.size();
-    const std::string type = demangle(typeid(T).name());
-    const char *typesuff = "";
-    os << "/*" << type << " " << name << "[" << n << "]*/";
-    os << "{";
-    if (type.find("unsigned long") != std::string::npos)
-        typesuff = "UL";
-    else if (type.find(" long") != std::string::npos)
-        typesuff = "L";
+    os << "  static const " << source_type<T>() << " " << name << "[" << n << "] = {";
     size_t i = 0;
     const int count = sizeof(T) >= 8 ? 4 : 10;
     for (auto v : vec) {
-        os << v << typesuff << (++i == vec.size() ? "" : ",");
+        save_constant(os, v);
+        os << (++i == vec.size() ? "" : ",");
         if (i % count == 0 && i != vec.size())
             os << "\n  ";
         else
             os << " ";
     }
-    os << "}";
+    os << "};\n";
 }
 
 struct json_lines {
@@ -432,12 +456,14 @@ private:
 
 struct generic_saver {
     generic_saver(std::ostream& os)
-        : m_os(os) {}
+        : m_os(os)
+        , m_out(&os)
+        , m_num_arrays(0) {}
 
+    /* Source text between the named visits. */
     template <typename T>
-    void dump(T& val) {
-        //assert(is_pod<T>::value);
-        m_os << val;
+    void dump(T const& val) {
+        *m_out << val;
     }
 
     template <typename T>
@@ -448,25 +474,40 @@ struct generic_saver {
             val.visit(*this);
         }
     }
+    /*
+        The named visits save as C++ source: `static const T name = T(...);`.
+        Each visit(name, visitor) of a class dumps its constructor call, and visits its
+        members by name for the arguments. So nested classes are nested constructor calls.
+        Vectors are declared as static arrays before, and passed as VECTOR(T)(size, array).
+        This VECTOR(T) is the vector type of the included classes, which must not copy the array.
+    */
     template <typename T>
     void visit(const std::string name, T& val) {
         if constexpr (is_pod<T>::value) {
-            save_pod(m_os, name, val);
-        } else {
+            save_pod(*m_out, name, val);
+        } else if (m_out != &m_os) {  // nested
             val.visit(name, *this);
+        } else {
+            std::ostringstream expr;
+            m_root = name;
+            m_out = &expr;
+            val.visit(name, *this);
+            m_out = &m_os;
+            m_os << "  static const " << demangle(typeid(T).name()) << " " << name << " = "
+                 << expr.str() << ";\n";
         }
     }
     void visit(const std::string name, const std::string val) {
         (void)name;
         // FIXME escape val
-        m_os << "\"" << val << "\"";
+        *m_out << "\"" << val << "\"";
     }
     //void visit(const std::string name, char *val) {
     //    m_os << "const char *" << name << " = \"" << val << "\";\n";
     //}
     void visit(const std::string val) {
         // FIXME escape val
-        m_os << val;
+        *m_out << val;
     }
 
     template <typename T, typename Allocator>
@@ -491,23 +532,11 @@ struct generic_saver {
     }
     template <typename T, typename Allocator>
     void visit(const std::string name, std::vector<T, Allocator> const& vec) {
-        if constexpr (is_pod<T>::value) {
-            save_vec(m_os, name, vec);
-        } else {
-            size_t n = vec.size();
-            visit(name, n);
-            for (auto& v : vec) visit(v); // no name comments
-        }
+        visit_vec(name, vec);
     }
     template <typename T, typename Allocator>
     void visit(const std::string name, std::vector<T, Allocator>& vec) {
-        if constexpr (is_pod<T>::value) {
-            save_vec(m_os, name, vec);
-        } else {
-            size_t n = vec.size();
-            visit(name, n);
-            for (auto& v : vec) visit(v); // no name comments
-        }
+        visit_vec(name, vec);
     }
 
     size_t bytes() {
@@ -515,7 +544,45 @@ struct generic_saver {
     }
 
 private:
+    template <typename Vec>
+    void visit_vec(const std::string& name, Vec& vec) {
+        const std::string type = source_type<typename Vec::value_type>();
+        if (m_out == &m_os) {  // not nested: only the array
+            m_root = name;
+            save_array(name, type, vec);
+        } else if (vec.empty()) {  // there are no empty arrays
+            *m_out << "VECTOR(" << type << ")()";
+        } else {
+            const std::string array = m_root + "_" + name + "_" + std::to_string(m_num_arrays++);
+            save_array(array, type, vec);
+            *m_out << "VECTOR(" << type << ")(" << vec.size() << ", " << array << ")";
+        }
+    }
+
+    /* The arrays of the elements are complete before, so directly to the stream. */
+    template <typename Vec>
+    void save_array(const std::string& name, const std::string& type, Vec& vec) {
+        if constexpr (is_pod<typename Vec::value_type>::value) {
+            save_vec(m_os, name, vec);
+        } else {
+            std::ostringstream elements;
+            std::ostream* out = m_out;
+            m_out = &elements;
+            size_t i = 0;
+            for (auto& v : vec) {
+                if (i++) elements << ",\n    ";
+                visit(name, v);
+            }
+            m_out = out;
+            m_os << "  static const " << type << " " << name << "[" << vec.size() << "] = {\n    "
+                 << elements.str() << "};\n";
+        }
+    }
+
     std::ostream& m_os;
+    std::ostream* m_out;  // m_os, or the buffered constructor calls of a named visit
+    std::string m_root;
+    size_t m_num_arrays;
 };
 
 struct saver : generic_saver {
